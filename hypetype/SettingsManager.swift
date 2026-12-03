@@ -17,6 +17,11 @@ class SettingsManager: ObservableObject {
         }
     }
 
+    /// Пользователь хоть раз явно выбирал вкл/выкл (иначе — первый запуск).
+    var hasExplicitChoice: Bool {
+        UserDefaults.standard.object(forKey: "isEnabled") != nil
+    }
+
     private init() {
         self.isEnabled = UserDefaults.standard.object(forKey: "isEnabled") as? Bool ?? false
     }

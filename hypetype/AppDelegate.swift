@@ -16,6 +16,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var editorWindow: NSWindow?
     weak var enabledMenuItem: NSMenuItem?
     weak var launchAtLoginMenuItem: NSMenuItem?
+    /// «Нет доступа к клавиатуре» — виден, только когда галочка стоит, а перехвата нет.
+    weak var accessWarningMenuItem: NSMenuItem?
     var permissionCheckTimer: Timer?
     var configWatcher: ConfigFileWatcher?
 
@@ -31,6 +33,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         setupMenuBar()
         startConfigWatcher()
+
+        NotificationCenter.default.addObserver(
+            forName: .eventTapStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateTapStatusUI() }
+        }
 
         if !checkAccessibilityPermissions() {
             startPermissionCheckTimer()
@@ -70,6 +78,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(enabledItem)
         self.enabledMenuItem = enabledItem
 
+        let warningItem = NSMenuItem(title: "⚠︎ Нет доступа к клавиатуре — открыть настройки…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        warningItem.isHidden = true
+        menu.addItem(warningItem)
+        self.accessWarningMenuItem = warningItem
+
         let launchAtLoginItem = NSMenuItem(title: "Запуск при старте", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchAtLoginItem.state = isLaunchAtLoginEnabled() ? .on : .off
         menu.addItem(launchAtLoginItem)
@@ -96,6 +109,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             startEventTap()
         } else {
             eventTapManager?.stop()
+        }
+        updateTapStatusUI()
+    }
+
+    /// Галочка «Виртуализация» — это желание пользователя; реальную работу перехвата
+    /// показываем отдельно: предупреждение в меню + приглушённая иконка.
+    func updateTapStatusUI() {
+        let wantsTap = settingsManager.isEnabled
+        let tapBroken: Bool
+        if permissionCheckTimer != nil {
+            tapBroken = true   // ждём выдачи Accessibility
+        } else if case .waitingForSystem = eventTapManager?.tapState {
+            tapBroken = wantsTap
+        } else {
+            tapBroken = false
+        }
+        accessWarningMenuItem?.isHidden = !tapBroken
+        statusItem?.button?.appearsDisabled = tapBroken
+    }
+
+    @objc func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -148,7 +184,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { window.center() }
     }
 
+    /// Системный запрос доступа показываем один раз на версию приложения (новая сборка
+    /// обычно требует выдать доступ заново), а не на каждом запуске. Дальше — пункт меню.
     func checkAccessibilityPermissions() -> Bool {
+        if AXIsProcessTrusted() { return true }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let key = "accessibilityPromptedForVersion"
+        guard UserDefaults.standard.string(forKey: key) != version else { return false }
+        UserDefaults.standard.set(version, forKey: key)
         let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true]
         return AXIsProcessTrustedWithOptions(options)
     }
@@ -163,9 +206,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 timer.invalidate()
                 self.permissionCheckTimer = nil
 
-                self.settingsManager.isEnabled = true
-                self.enabledMenuItem?.state = .on
+                // Включаем сами только при первом запуске; явный выбор «выключено» уважаем.
+                if !self.settingsManager.hasExplicitChoice {
+                    self.settingsManager.isEnabled = true
+                }
+                self.enabledMenuItem?.state = self.settingsManager.isEnabled ? .on : .off
                 self.startEventTap()
+                self.updateTapStatusUI()
+                guard self.settingsManager.isEnabled else { return }
 
                 DispatchQueue.main.async {
                     let alert = NSAlert()
@@ -176,6 +224,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        updateTapStatusUI()
     }
 
     func startEventTap() {
@@ -185,6 +234,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             eventTapManager = EventTapManager()
         }
         eventTapManager?.start()
+        updateTapStatusUI()
     }
 
     // MARK: - Launch at Login

@@ -11,6 +11,11 @@ import OSLog
 
 private let log = Logger(subsystem: "hypetype", category: "EventTap")
 
+extension Notification.Name {
+    /// object — EventTapSupervisor.State
+    static let eventTapStateDidChange = Notification.Name("eventTapStateDidChange")
+}
+
 class EventTapManager {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -27,15 +32,41 @@ class EventTapManager {
     private var diacriticIndicator: DiacriticIndicatorWindow?
     private var diacriticTimeout: TimeInterval = 3.0   // из [macOS] DiacriticTimeoutMs
 
-    // Повтор создания Event Tap, если система отказала (см. scheduleTapRetry)
-    private var tapRetryTimer: DispatchWorkItem?
-    private static let tapRetryInterval: TimeInterval = 2.0
+    // Жизненный цикл tap: повторы при отказе системы + watchdog (см. EventTapSupervisor)
+    private var supervisor: EventTapSupervisor!
+    private var wakeObserver: NSObjectProtocol?
+
+    /// Текущее состояние перехвата — для меню (галочка ≠ «перехват реально работает»).
+    var tapState: EventTapSupervisor.State { supervisor.state }
 
     private var isTypographing = false                 // буферная операция типографа в процессе
     private static let typographKeyCode = 0x33         // Backspace/Delete (R⌥+Backspace)
 
     init() {
         self.symbolInserter = SymbolInserter(eventTapManager: self)
+        self.supervisor = EventTapSupervisor(hooks: .init(
+            createTap: { [unowned self] in self.createTap() },
+            removeTap: { [unowned self] in self.removeTap() },
+            isTapAlive: { [unowned self] in self.isTapAlive() },
+            reenableTap: { [unowned self] in self.reenableTap() },
+            shouldRun: { SettingsManager.shared.isEnabled }
+        ))
+        supervisor.onStateChange = { state in
+            NotificationCenter.default.post(name: .eventTapStateDidChange, object: state)
+        }
+        supervisor.onCreateFailed = { attempt, shouldLog in
+            guard shouldLog else { return }
+            log.error("Failed to create Event Tap (attempt \(attempt)) — \(Self.permissionDiagnostics()); retrying in \(EventTapSupervisor.retryDelay(afterAttempt: attempt))s")
+        }
+        supervisor.onRecovered = { [unowned self] how in
+            log.info("Event Tap recovered (\(how)), \(self.mappings.count) mappings loaded")
+        }
+        // После сна tap бывает выключен системой без события tapDisabled — проверяем сразу.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.supervisor.checkHealth() }
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(mappingsDidChange),
@@ -46,8 +77,10 @@ class EventTapManager {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         diacriticTimer?.cancel()
-        tapRetryTimer?.cancel()
+        // Callback tap держит unretained-указатель на self: tap обязан умереть раньше нас.
+        removeTap()
     }
 
     // MARK: - Диакритика
@@ -113,25 +146,23 @@ class EventTapManager {
         mappings = layout.toMacMappings()
         diacriticTimeout = layout.diacriticTimeoutSeconds
 
-        tapRetryTimer?.cancel()
-        tapRetryTimer = nil
-        // Повторный start() без stop() не должен плодить второй tap.
-        removeTap()
-
-        if createTap() {
+        // Повторный start() без stop() не плодит второй tap — supervisor сначала убирает старый.
+        supervisor.start()
+        if supervisor.state == .running {
             log.info("Event Tap started, \(self.mappings.count) mappings loaded")
-        } else {
-            log.error("Failed to create Event Tap — grant Accessibility permission in System Settings")
-            scheduleTapRetry()
         }
     }
 
     func stop() {
-        tapRetryTimer?.cancel()
-        tapRetryTimer = nil
-        guard eventTap != nil else { return }
-        removeTap()
-        log.info("Event Tap stopped")
+        let wasRunning = eventTap != nil
+        supervisor.stop()
+        cancelDiacriticMode()
+        if wasRunning { log.info("Event Tap stopped") }
+    }
+
+    /// Состояние прав для диагностики: «Accessibility» и «Input Monitoring» по отдельности.
+    static func permissionDiagnostics() -> String {
+        "accessibility=\(AXIsProcessTrusted()), listenEvents=\(CGPreflightListenEventAccess()), postEvents=\(CGPreflightPostEventAccess())"
     }
 
     private func createTap() -> Bool {
@@ -171,22 +202,15 @@ class EventTapManager {
         rightOptionPressed = false
     }
 
-    /// Система может отказать в создании tap, хотя доступ уже выдан: сразу после
-    /// включения тумблера в «Универсальном доступе» или на старте при входе в систему.
-    /// Без повтора «Виртуализация» остаётся с галочкой, а перехвата нет — правый ⌥
-    /// печатает стандартные символы macOS, пока галочку не переключат вручную.
-    private func scheduleTapRetry() {
-        let retry = DispatchWorkItem { [weak self] in
-            guard let self = self, self.eventTap == nil, SettingsManager.shared.isEnabled else { return }
-            if self.createTap() {
-                self.tapRetryTimer = nil
-                log.info("Event Tap started after retry, \(self.mappings.count) mappings loaded")
-            } else {
-                self.scheduleTapRetry()
-            }
-        }
-        tapRetryTimer = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tapRetryInterval, execute: retry)
+    private func isTapAlive() -> Bool {
+        guard let tap = eventTap else { return false }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+    }
+
+    private func reenableTap() -> Bool {
+        guard let tap = eventTap, CFMachPortIsValid(tap) else { return false }
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return CGEvent.tapIsEnabled(tap: tap)
     }
 
     func reloadMappings() {
@@ -199,6 +223,16 @@ class EventTapManager {
     // MARK: - Event handling
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        // Первым делом: если система выключила tap, включаем обратно. Раньше эта проверка
+        // стояла после ранних return (isInserting / isTypographing) — выключение во время
+        // вставки или типографа терялось, и перехват умирал до ручного переключения.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            rightOptionPressed = false   // пока tap молчал, отпускание ⌥ могло пройти мимо
+            log.warning("Event Tap re-enabled after system disable (\(type == .tapDisabledByTimeout ? "timeout" : "user input"))")
+            return Unmanaged.passUnretained(event)
+        }
+
         if symbolInserter.isInserting { return Unmanaged.passUnretained(event) }
 
         // Во время буферной операции типографа глотаем только повторные нажатия
@@ -209,12 +243,6 @@ class EventTapManager {
                 let kc = Int(event.getIntegerValueField(.keyboardEventKeycode))
                 if kc == Self.typographKeyCode { return nil }
             }
-            return Unmanaged.passUnretained(event)
-        }
-
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
-            log.warning("Event Tap re-enabled after system disable")
             return Unmanaged.passUnretained(event)
         }
 
